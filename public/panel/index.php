@@ -208,6 +208,71 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
         }
         header('Location: ./?v=regalos&ok=regalo');
         exit;
+    } elseif ($accion === 'guardar_lista') {
+        // Edición tipo planilla: llegan todas las filas; se actualiza solo
+        // la que cambió. Una fila con saludo vacío o cupos raros se salta y
+        // se avisa, sin perder el resto.
+        $nombres = (array) ($_POST['nombre'] ?? []);
+        $malas = 0;
+        $cambiadas = 0;
+        $q = db()->prepare('SELECT nombre, busqueda, cupos, telefono FROM invitados WHERE id = ?');
+        $u = db()->prepare('UPDATE invitados SET nombre = ?, busqueda = ?, cupos = ?, telefono = ? WHERE id = ?');
+        foreach ($nombres as $id => $nombre) {
+            $id = (int) $id;
+            $n = limpiar_texto($nombre, 120);
+            $c = $leerCupos($_POST['cupos'][$id] ?? null);
+            if ($n === null || $c === null) {
+                $malas++;
+                continue;
+            }
+            $b = limpiar_texto($_POST['busqueda'][$id] ?? null, 600) ?? '';
+            $tel = limpiar_texto($_POST['telefono'][$id] ?? null, 40);
+            $q->execute([$id]);
+            $antes = $q->fetch();
+            if ($antes && [$antes['nombre'], $antes['busqueda'], (int) $antes['cupos'], $antes['telefono']] !== [$n, $b, $c, $tel]) {
+                $u->execute([$n, $b, $c, $tel, $id]);
+                $cambiadas++;
+            }
+        }
+        $aviso = $cambiadas === 1 ? 'Se guardó 1 invitado.' : "Se guardaron {$cambiadas} invitados.";
+        if ($malas) {
+            $error = "{$malas} fila(s) no se guardaron: falta el saludo o los cupos no están entre 1 y 11.";
+        }
+    } elseif ($accion === 'unir') {
+        // Varias filas → una sola invitación (ej. "Colegas del Duoc"): el
+        // grupo se encuentra buscando el nombre de cualquiera y suma cupos.
+        $ids = array_values(array_filter(array_map('intval', (array) ($_POST['sel'] ?? []))));
+        $grupo = limpiar_texto($_POST['grupo'] ?? null, 120);
+        if (count($ids) < 2 || $grupo === null) {
+            $error = 'Para unir, marca al menos 2 invitados y escribe el nombre del grupo.';
+        } else {
+            $marcas = implode(',', array_fill(0, count($ids), '?'));
+            $q = db()->prepare("SELECT COUNT(*) FROM confirmaciones WHERE invitado_id IN ({$marcas})");
+            $q->execute($ids);
+            if ((int) $q->fetchColumn() > 0) {
+                $error = 'Alguno de los marcados ya respondió: no se puede unir sin perder su respuesta.';
+            } else {
+                $q = db()->prepare("SELECT * FROM invitados WHERE id IN ({$marcas}) ORDER BY nombre");
+                $q->execute($ids);
+                $filas = $q->fetchAll();
+                $buscar = [];
+                $cupos = 0;
+                $tel = null;
+                foreach ($filas as $f) {
+                    $buscar[] = $f['nombre'];
+                    if ($f['busqueda'] !== '') $buscar[] = $f['busqueda'];
+                    $cupos += (int) $f['cupos'];
+                    $tel ??= $f['telefono'] ?: null;
+                }
+                $pdo = db();
+                $pdo->beginTransaction();
+                $agregar($grupo, mb_substr(implode(', ', $buscar), 0, 600), min(11, $cupos), $tel);
+                $pdo->prepare("DELETE FROM invitados WHERE id IN ({$marcas})")->execute($ids);
+                $pdo->commit();
+                header('Location: ./?modo=editar&ok=unidos');
+                exit;
+            }
+        }
     } elseif ($accion === 'editar') {
         $id = filter_var($_POST['id'] ?? null, FILTER_VALIDATE_INT);
         $nombre = limpiar_texto($_POST['nombre'] ?? null, 120);
@@ -260,7 +325,7 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
 $avisos = ['borrada' => 'Respuesta eliminada.', 'agregado' => 'Invitado agregado.',
            'cupos' => 'Cupos actualizados.', 'quitado' => 'Invitado quitado de la lista.', 'foto' => 'Foto eliminada.', 'regalo' => 'Aviso de regalo eliminado.',
            'contenido' => 'Contenido guardado. La invitación ya lo muestra.',
-           'editado' => 'Invitado actualizado.', 'anotado' => 'Respuesta anotada.'];
+           'editado' => 'Invitado actualizado.', 'unidos' => 'Listo: quedaron como una sola invitación de grupo.', 'anotado' => 'Respuesta anotada.'];
 $aviso ??= $avisos[$_GET['ok'] ?? ''] ?? null;
 
 // ── Datos ───────────────────────────────────────────────────────────────
@@ -434,6 +499,17 @@ $url = static fn(array $cambios): string => '?' . http_build_query(array_merge(
   select { font:inherit; border:1px solid var(--linea); background:var(--claro); padding:8px 10px; border-radius:3px; width:100%; color:var(--tinta); }
   tr:target { outline:2px solid var(--dorado); }
   .lista-simple li { margin:6px 0; }
+  .tabla-planilla { overflow-x:auto; border:1px solid var(--linea); border-radius:4px; max-height:65vh; overflow-y:auto; }
+  .planilla table { border:0; min-width:760px; }
+  .planilla th { position:sticky; top:0; z-index:1; }
+  .planilla td { padding:4px 6px; }
+  .planilla td input:not([type=checkbox]) { padding:6px 8px; }
+  .planilla input.num { width:64px; }
+  .planilla input[type=checkbox] { width:18px; height:18px; }
+  .barra-planilla { position:sticky; bottom:0; display:flex; flex-wrap:wrap; gap:10px; align-items:center; justify-content:space-between; padding:12px 0; background:linear-gradient(transparent, var(--papel) 30%); }
+  .barra-planilla .unir { display:flex; gap:6px; flex:1; min-width:280px; justify-content:flex-end; }
+  .barra-planilla .unir input { max-width:300px; }
+  @media (max-width:760px) { .planilla table, .planilla thead, .planilla tbody, .planilla tr, .planilla td { display:revert; } .planilla thead { display:table-header-group; } }
   form.contenido { display:grid; gap:14px; max-width:760px; }
   .fila3 { display:grid; grid-template-columns:1fr 1fr 1fr; gap:8px; }
   .fila > div, .fila3 > div { min-width:0; }
@@ -542,7 +618,51 @@ $url = static fn(array $cambios): string => '?' . http_build_query(array_merge(
       <p class="sub">Cómo busca: el invitado escribe su nombre y apellido en la invitación, y se le encuentra si esas palabras están en el saludo o en alguno de los nombres para buscar (sin importar tildes, mayúsculas ni el orden). "Juan Pérez" encuentra a "Juan Carlos Pérez Soto".</p>
     </details>
 
-    <?php if ($t['invitados'] === 0): ?>
+    <?php $modoEditar = ($_GET['modo'] ?? '') === 'editar' || ($_POST['accion'] ?? '') === 'guardar_lista' || ($_POST['accion'] ?? '') === 'unir'; ?>
+    <?php if ($t['invitados'] > 0): ?>
+      <p style="margin:0 0 14px">
+        <?php if ($modoEditar): ?>
+          <a class="boton" href="./">← Volver a la lista</a>
+        <?php else: ?>
+          <a class="boton principal" href="?modo=editar">✎ Editar la lista completa</a>
+          <span class="sub">Nombres, apellidos, cupos y grupos, todo de una vez.</span>
+        <?php endif; ?>
+      </p>
+    <?php endif; ?>
+
+    <?php if ($modoEditar && $t['invitados'] > 0): ?>
+      <form method="post" class="planilla">
+        <input type="hidden" name="csrf" value="<?= e(token_csrf()) ?>">
+        <p class="sub" style="margin:0 0 10px">
+          <b>Saludo</b>: cómo aparece en la invitación ("Ana González", "Familia Pérez", "Colegas del Duoc").
+          <b>Nombres para buscar</b>: nombre y apellido de cada persona, separados por coma — así se encuentran al confirmar.
+          <b>Cupos</b>: 1 si va solo/a, 2 si va con acompañante, etc.
+        </p>
+        <div class="tabla-planilla">
+          <table>
+            <thead><tr class="eyebrow"><th></th><th>Saludo</th><th>Nombres para buscar</th><th>Cupos</th><th>Teléfono</th></tr></thead>
+            <tbody>
+            <?php foreach ($invitados as $i): $id = (int) $i['id']; $resp = isset($porInvitado[$id]); ?>
+              <tr>
+                <td><input type="checkbox" name="sel[]" value="<?= $id ?>" aria-label="Marcar <?= e($i['nombre']) ?>" <?= $resp ? 'title="Ya respondió"' : '' ?>></td>
+                <td><input name="nombre[<?= $id ?>]" value="<?= e($i['nombre']) ?>" maxlength="120" required><?php if ($resp): ?><div class="sub">ya respondió</div><?php endif; ?></td>
+                <td><input name="busqueda[<?= $id ?>]" value="<?= e($i['busqueda']) ?>" maxlength="600" placeholder="Nombre Apellido, Nombre Apellido"></td>
+                <td><input name="cupos[<?= $id ?>]" type="number" min="1" max="11" value="<?= (int) $i['cupos'] ?>" class="num"></td>
+                <td><input name="telefono[<?= $id ?>]" value="<?= e((string) $i['telefono']) ?>" maxlength="40" placeholder="+56 9…"></td>
+              </tr>
+            <?php endforeach; ?>
+            </tbody>
+          </table>
+        </div>
+        <div class="barra-planilla">
+          <button class="principal" type="submit" name="accion" value="guardar_lista">Guardar todos los cambios</button>
+          <span class="unir">
+            <input name="grupo" maxlength="120" placeholder="Nombre del grupo, ej. Colegas del Duoc" aria-label="Nombre del grupo">
+            <button type="submit" name="accion" value="unir" onclick="return confirm('¿Unir los invitados marcados en una sola invitación? (Guarda antes otros cambios que tengas sin guardar.)')">Unir marcados en un grupo</button>
+          </span>
+        </div>
+      </form>
+    <?php elseif ($t['invitados'] === 0): ?>
       <div class="vacio">
         <h2 style="font-size:1.5rem">La lista está vacía</h2>
         <p>Mientras no haya invitados cargados, cualquiera puede confirmar escribiendo su nombre.<br>Desde el primer invitado, solo podrán confirmar quienes estén en la lista.</p>
