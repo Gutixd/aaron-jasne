@@ -39,8 +39,8 @@ const programa: ItemPrograma[] = [
   { hora: "Y después", titulo: "¡Fiesta!", detalle: "buffet y bar abierto", icono: "musica" },
 ];
 
-/** Galería: public/fotos/galeria-1.jpg … galeria-4.jpg (agregar números para más fotos) */
-const galeria = [1, 2, 3, 4].map((n) => ({
+/** Galería: public/fotos/galeria-1.jpg … galeria-8.jpg (agregar números para más fotos) */
+const galeria = [1, 2, 3, 4, 5, 6, 7, 8].map((n) => ({
   src: `/fotos/galeria-${n}.jpg`,
   alt: `Aaron y Jasne ${n}`,
 }));
